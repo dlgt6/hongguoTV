@@ -643,7 +643,7 @@ class TvSocial(
                                 gradientMatrix.reset()
                                 gradientMatrix.setScale(item.widthPx, 1f)
                                 gradientMatrix.postTranslate(x, 0f)
-                                shader.localMatrix = gradientMatrix
+                                shader.setLocalMatrix(gradientMatrix)
                                 fill.shader = shader
                             } else {
                                 fill.shader = null
