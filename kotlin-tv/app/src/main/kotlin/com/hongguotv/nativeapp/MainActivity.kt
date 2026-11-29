@@ -485,6 +485,12 @@ class MainActivity : Activity() {
             (controls.visibility == View.VISIBLE && controls.childCount > 0)
 
     private var playbackClock: TextClock? = null
+    private var playbackHud: PlaybackHudView? = null
+    private var hudTitle = ""
+    private var hudClock = ""
+    private var hudProgress = ""
+    private var hudSpeed = ""
+    private val hudSpeedMeter = DownloadSpeedMeter()
     private var transportPlay: TextView? = null
     private var sleepButton: TextView? = null
     private var relayDialog: AlertDialog? = null
@@ -506,6 +512,7 @@ class MainActivity : Activity() {
                 if (screen == "player") {
                     if (sleepTimer.poll()) stopForSleep()
                     updateClock()
+                    updateCornerHud()
                     if (hud.visibility == View.VISIBLE || library.alwaysShowProgress) updatePlaybackText()
                     maybePrefetch()
                     maybePrepareSeason()
@@ -2441,6 +2448,7 @@ class MainActivity : Activity() {
                     lateinit var decoder: TextView
                     decoder = setting("解码方式  ·  ${library.videoDecoderMode.label}") { showVideoDecoderPicker(decoder, false) }
                     toggle("常驻播放进度", library.alwaysShowProgress) { library.alwaysShowProgress = it }
+                    toggle("四角信息（标题/时间/进度/网速）", library.cornerInfo) { library.cornerInfo = it }
                     toggle("自动连播", library.autoNext) { library.autoNext = it }
                     toggle("跨季自动连播（需开启自动连播）", library.seasonAutoplay) { library.seasonAutoplay = it }
                 }
@@ -3125,6 +3133,9 @@ class MainActivity : Activity() {
                     topMargin = (resources.displayMetrics.heightPixels * .05f).toInt()
                     rightMargin = dp(widthDp() * .05f)
                 })
+            }
+            playbackHud = PlaybackHudView(this).also { hudView ->
+                root.addView(hudView, FrameLayout.LayoutParams(-1, -1))
             }
             hud =
                 column().apply {
@@ -4412,6 +4423,37 @@ class MainActivity : Activity() {
         addButton(controls, "返回选集") { returnToDetail(true) }
     }
 
+    private fun updateCornerHud() {
+        val view = playbackHud ?: return
+        val visible = screen == "player" && library.cornerInfo
+        view.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) {
+            hudSpeedMeter.reset()
+            return
+        }
+        // 四角信息已包含右上系统时间，避免与旧播放时钟重叠。
+        playbackClock?.visibility = View.GONE
+        val now = java.util.Calendar.getInstance()
+        val clock = PlaybackHudFormat.wallClock(
+            now.get(java.util.Calendar.HOUR_OF_DAY), now.get(java.util.Calendar.MINUTE))
+        val position = currentPosition()
+        val duration = player?.duration ?: 0L
+        val progress = "${PlaybackHudFormat.clock(position)} / ${PlaybackHudFormat.clock(duration)}"
+        val sample = player?.let {
+            hudSpeedMeter.sample(it.bufferedPosition, android.os.SystemClock.elapsedRealtime())
+        } ?: 0.0
+        val speed = PlaybackHudFormat.speed(sample)
+        if (hudTitle != playbackTitle.text.toString() || hudClock != clock ||
+            hudProgress != progress || hudSpeed != speed
+        ) {
+            hudTitle = playbackTitle.text.toString()
+            hudClock = clock
+            hudProgress = progress
+            hudSpeed = speed
+            view.update(hudTitle, clock, progress, speed)
+        }
+    }
+
     private fun updateClock() {
         playbackClock?.visibility = if (screen == "player" && library.clockMode != 0 &&
             (library.clockMode == 2 || hud.visibility == View.VISIBLE)) View.VISIBLE else View.GONE
@@ -4423,6 +4465,7 @@ class MainActivity : Activity() {
         hideAutoplayOverlay = false
         hud.visibility = View.VISIBLE
         updateClock()
+        updateCornerHud()
         updatePlaybackText()
         main.removeCallbacks(hideHud)
         if (player?.isPlaying == true && !playerControlsOpen() && !playerModalOpen()) main.postDelayed(hideHud, 4500)
@@ -4773,6 +4816,7 @@ class MainActivity : Activity() {
             "常驻播放进度 ${if (library.alwaysShowProgress) "开启" else "关闭"}",
             "播放信息",
             "自动降低清晰度 ${if (library.autoQualityDowngrade) "开启" else "关闭"}",
+            "四角信息 ${if (library.cornerInfo) "开启" else "关闭"}",
         ), anchor, { choice ->
             main.post {
                 if (screen == "player" && anchor.isAttachedToWindow) when (choice) {
@@ -4785,6 +4829,7 @@ class MainActivity : Activity() {
                     6 -> showRotationPicker(anchor)
                     7 -> { library.alwaysShowProgress = !library.alwaysShowProgress; updatePersistentProgress(); showPlaybackSettings(anchor) }
                     9 -> setAutoQualityDowngrade(!library.autoQualityDowngrade, true)
+                    10 -> { library.cornerInfo = !library.cornerInfo; updateCornerHud(); showPlaybackSettings(anchor) }
                     8 -> {
                         val format = if (playbackReady) player?.videoFormat else null
                         val decoder = if (playbackReady) playerDiagnostics?.videoDecoder else null

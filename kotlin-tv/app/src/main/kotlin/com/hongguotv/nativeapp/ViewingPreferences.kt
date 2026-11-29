@@ -15,6 +15,7 @@ internal data class ViewingPreferences(
     val seasonAutoplay: Boolean = false,
     val videoDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTOMATIC,
     val autoQualityDowngrade: Boolean = true,
+    val cornerInfo: Boolean = true,
 ) {
     fun initialTab(): Int = startupPage
     companion object {
@@ -30,6 +31,7 @@ internal data class ViewingPreferences(
                 values["seasonAutoplay"] as? Boolean ?: false,
                 decoderMode ?: oldDecoderMode,
                 values["autoQualityDowngrade"] as? Boolean ?: true,
+                values["cornerInfo"] as? Boolean ?: true,
             )
         }
     }
