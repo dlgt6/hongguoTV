@@ -7,6 +7,8 @@ internal data class DanmakuItem(val id: String, val text: String, val timeMs: Lo
 
 internal data class ScheduledDanmaku(
     val text: String,
+    /** 源弹幕 id，彩色模式下据此稳定取色；合并弹幕保留最早一条的 id。 */
+    val id: String,
     val startMs: Long,
     val lane: Int,
     val endMs: Long,
@@ -15,6 +17,54 @@ internal data class ScheduledDanmaku(
 ) {
     fun xAt(timeMs: Long, viewportWidthPx: Int): Float =
         viewportWidthPx - (viewportWidthPx + widthPx) * (timeMs - startMs).toFloat() / (endMs - startMs)
+}
+
+/** 弹幕取色方式，与 guoapp 的 DanmakuColorMode 保持一致。 */
+internal enum class DanmakuColorMode(val preference: String, val label: String) {
+    NORMAL("normal", "默认"),
+    COLORFUL("colorful", "彩色"),
+    GRADIENT("gradient", "渐变");
+
+    companion object {
+        fun fromPreference(value: String?): DanmakuColorMode =
+            entries.firstOrNull { it.preference == value } ?: NORMAL
+    }
+}
+
+/** 纯 JVM 可测的取色逻辑：ARGB 整数，不依赖 android.graphics.Color。 */
+internal object DanmakuPalette {
+    /** 默认模式下的固定色选项，顺序与 FIXED_LABELS 对应。 */
+    val FIXED = intArrayOf(
+        0xFFFFFFFF.toInt(), // 白色
+        0xFFFFE066.toInt(), // 黄色
+        0xFF66E0FF.toInt(), // 青色
+        0xFFFF8FB8.toInt(), // 粉色
+        0xFF8CF08C.toInt(), // 绿色
+    )
+    val FIXED_LABELS = listOf("白色", "黄色", "青色", "粉色", "绿色")
+
+    /** 彩色模式调色板，取自 guoapp 的 _colorfulPalette。 */
+    val COLORFUL = intArrayOf(
+        0xFFFFFFFF.toInt(), // 白
+        0xFFFF5252.toInt(), // 红
+        0xFFFFEB3B.toInt(), // 黄
+        0xFF69F0AE.toInt(), // 绿
+        0xFF40C4FF.toInt(), // 青
+        0xFFE040FB.toInt(), // 紫
+        0xFFFFAB40.toInt(), // 橙
+    )
+
+    /** 渐变模式终点色（青色），起点为固定色。 */
+    val GRADIENT_END = 0xFF00FFFF.toInt()
+
+    fun fixedColor(index: Int): Int = FIXED[index.coerceIn(FIXED.indices)]
+
+    /** 与 guoapp 相同的 31 进制哈希，保证同一弹幕 id 每次颜色一致。 */
+    fun colorFor(id: String): Int {
+        var hash = 0
+        for (char in id) hash = (hash * 31 + char.code) and 0x7FFFFFFF
+        return COLORFUL[hash % COLORFUL.size]
+    }
 }
 
 internal data class DanmakuRegion(val topPx: Int, val heightPx: Int) {
@@ -76,18 +126,20 @@ internal object DanmakuLayout {
         // 先按真实 id 去重，避免重叠时间段重复计数；相同文字只在五秒内合并。
         val unique = items.distinctBy { it.id.ifBlank { "${it.timeMs}:${it.text}" } }
             .sortedWith(compareBy<DanmakuItem> { it.timeMs }.thenBy { it.id })
-        val prepared = mutableListOf<Triple<String, Long, Int>>()
+        data class Prepared(val text: String, val id: String, val atMs: Long, val count: Int)
+        val prepared = mutableListOf<Prepared>()
         val latest = mutableMapOf<String, Int>()
         for (item in unique) {
             val text = item.text.trim()
             if (text.isEmpty()) continue
             val index = if (merge) latest[text] else null
             val previous = index?.let { prepared[it] }
-            if (previous != null && item.timeMs - previous.second <= 5000L) {
-                prepared[index!!] = previous.copy(third = previous.third + 1)
+            if (previous != null && item.timeMs - previous.atMs <= 5000L) {
+                // 合并弹幕保留最早一条的 id，彩色取色因此稳定。
+                prepared[index!!] = previous.copy(count = previous.count + 1)
             } else {
                 latest[text] = prepared.size
-                prepared += Triple(text, item.timeMs, 1)
+                prepared += Prepared(text, item.id, item.timeMs, 1)
             }
         }
 
@@ -95,7 +147,7 @@ internal object DanmakuLayout {
         val clearanceMs = LongArray(lanes)
         val output = ArrayList<ScheduledDanmaku>(prepared.size)
         var overflowCount = 0
-        for ((text, at, count) in prepared) {
+        for ((text, id, at, count) in prepared) {
             val display = if (count > 1) "$text ×$count" else text
             val widthPx = measureText(display)
             val clearance = ceil(travelMs * (widthPx.toDouble() + gapPx) / (viewportWidthPx + widthPx))
@@ -118,7 +170,7 @@ internal object DanmakuLayout {
                 bestLane = overflowCount++ % lanes
                 bestStart = latestStart
             }
-            val item = ScheduledDanmaku(display, bestStart, bestLane, bestStart + travelMs, count, widthPx)
+            val item = ScheduledDanmaku(display, id, bestStart, bestLane, bestStart + travelMs, count, widthPx)
             lastOnLane[bestLane] = item
             clearanceMs[bestLane] = clearance
             output += item

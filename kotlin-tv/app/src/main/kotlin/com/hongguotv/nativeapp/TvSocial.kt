@@ -265,6 +265,16 @@ class TvSocial(
             { "显示区域：${it.label}" }) {
             prefs.edit().putString("area", it.preference).apply()
         }
+        cycle(DanmakuColorMode.entries,
+            { DanmakuColorMode.fromPreference(prefs.getString("colorMode", null)) },
+            { "彩色弹幕：${it.label}" }) {
+            prefs.edit().putString("colorMode", it.preference).apply()
+        }
+        cycle(DanmakuPalette.FIXED.indices.toList(),
+            { prefs.getInt("color", 0).coerceIn(DanmakuPalette.FIXED.indices) },
+            { "弹幕颜色：${DanmakuPalette.FIXED_LABELS[it]}" }) {
+            prefs.edit().putInt("color", it).apply()
+        }
         numberOption("lanes", 0, listOf(2, 4, 0, MAX_LANES), { lanes ->
             val density = when (lanes) {
                 2 -> "极少（$lanes 行）"
@@ -528,6 +538,11 @@ class TvSocial(
         private var travelMs = DEFAULT_TRAVEL_MS
         private var firstBaseline = 0f
         private var lineHeightPx = 0
+        private var colorMode = DanmakuColorMode.NORMAL
+        private var fixedColor = Color.WHITE
+        private var fillAlpha = 255
+        private var gradientShader: LinearGradient? = null
+        private val gradientMatrix = Matrix()
 
         fun setRows(values: List<JSONObject>) {
             items = values.mapNotNull {
@@ -548,11 +563,22 @@ class TvSocial(
             val textSizePx = dp(prefs.getInt("font", DEFAULT_FONT_DP).coerceIn(16, 40))
             val strokePx = dp(prefs.getInt("stroke", DEFAULT_STROKE_DP).coerceIn(0, 3))
             val alpha = prefs.getInt("alpha", DEFAULT_OPACITY).coerceIn(20, 100) * 255 / 100
+            fillAlpha = alpha
             fill.textSize = textSizePx.toFloat()
             fill.alpha = alpha
             outline.textSize = fill.textSize
             outline.alpha = alpha
             outline.strokeWidth = strokePx.toFloat()
+            colorMode = DanmakuColorMode.fromPreference(prefs.getString("colorMode", null))
+            fixedColor = DanmakuPalette.fixedColor(prefs.getInt("color", 0))
+            // 渐变颜色随时间变化，用相对坐标 + 局部矩阵，避免每条弹幕重复创建着色器。
+            gradientShader =
+                if (colorMode == DanmakuColorMode.GRADIENT)
+                    LinearGradient(
+                        0f, 0f, 1f, 0f,
+                        fixedColor, DanmakuPalette.GRADIENT_END, Shader.TileMode.CLAMP,
+                    )
+                else null
 
             val metrics = fill.fontMetricsInt
             val textHeightPx = (metrics.bottom - metrics.top + strokePx).coerceAtLeast(1)
@@ -600,10 +626,37 @@ class TvSocial(
                 val saveCount = canvas.save()
                 canvas.clipRect(0, region.topPx, width, region.topPx + region.heightPx)
                 val hasOutline = outline.strokeWidth > 0f
+                val shader = gradientShader
                 for (index in first until end) {
                     val item = scheduled[index]
                     val x = item.xAt(now, width)
                     val y = firstBaseline + item.lane * lineHeightPx
+                    when (colorMode) {
+                        DanmakuColorMode.COLORFUL -> {
+                            fill.shader = null
+                            fill.color = DanmakuPalette.colorFor(item.id)
+                            fill.alpha = fillAlpha
+                        }
+                        DanmakuColorMode.GRADIENT -> {
+                            if (shader != null) {
+                                // 局部坐标 0..1 映射到本条弹幕的实际宽度与位置。
+                                gradientMatrix.reset()
+                                gradientMatrix.setScale(item.widthPx, 1f)
+                                gradientMatrix.postTranslate(x, 0f)
+                                shader.localMatrix = gradientMatrix
+                                fill.shader = shader
+                            } else {
+                                fill.shader = null
+                                fill.color = fixedColor
+                            }
+                            fill.alpha = fillAlpha
+                        }
+                        DanmakuColorMode.NORMAL -> {
+                            fill.shader = null
+                            fill.color = fixedColor
+                            fill.alpha = fillAlpha
+                        }
+                    }
                     if (hasOutline) canvas.drawText(item.text, x, y, outline)
                     canvas.drawText(item.text, x, y, fill)
                 }
