@@ -634,6 +634,11 @@ class MainActivity : Activity() {
         return view
     }
 
+    // 应用内字号倍率在上下文创建时注入，所有 sp 文字统一生效。
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppFont.wrap(newBase))
+    }
+
     // 启动入口：创建根容器，初始化账户、更新和媒体控制，再异步读取本机记录。
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -2460,6 +2465,14 @@ class MainActivity : Activity() {
                             catalogShell = null
                             showCatalog()
                         }, selected = TvStyle.themes.indexOf(TvStyle.current))
+                    }
+                    lateinit var font: TextView
+                    font = setting("字体大小  ·  ${AppFont.label(this)}") {
+                        tvTools.choose("字体大小", AppFont.labels, font, { choice ->
+                            AppFont.select(this, AppFont.scales[choice])
+                            font.text = "字体大小  ·  ${AppFont.labels[choice]}"
+                            main.post { recreate() }
+                        }, selected = AppFont.index(this))
                     }
                     val labels = listOf("首页", "找剧", "排行榜", "收藏", "观看历史", "账户预约", "设置", "搜索", "随心看")
                     lateinit var startup: TextView

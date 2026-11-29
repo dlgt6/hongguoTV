@@ -64,7 +64,8 @@ internal class DownloadSpeedMeter {
 /** 播放时四角信息覆盖层：不聚焦、不拦截触摸，仅绘制文字。 */
 internal class PlaybackHudView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
-    private val textPx = 16f * density
+    // 用 scaledDensity 让四角信息跟随系统字号及应用内「字体大小」设置。
+    private val textPx = 16f * context.resources.displayMetrics.scaledDensity
     private val shadow =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(170, 0, 0, 0)
