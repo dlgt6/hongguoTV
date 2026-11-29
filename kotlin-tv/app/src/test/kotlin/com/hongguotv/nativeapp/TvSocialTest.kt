@@ -134,6 +134,41 @@ class TvSocialTest {
     }
 
     @Test
+    fun colorfulDanmakuModeAndFixedColorPersistAcrossOpeningTheDialog() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val social = TvSocial(activity, { null }, { null })
+        val anchor = Button(activity)
+        try {
+            social.settings(anchor)
+            fun row(prefix: String) = views(ShadowDialog.getLatestDialog().window!!.decorView)
+                .single { it.text.toString().startsWith(prefix) }
+            val mode = row("彩色弹幕：")
+            assertEquals("彩色弹幕：默认", mode.text.toString())
+            mode.performClick()
+            assertEquals("彩色弹幕：彩色", mode.text.toString())
+            assertEquals("colorful", activity.getSharedPreferences("social", 0).getString("colorMode", null))
+            mode.performClick()
+            assertEquals("彩色弹幕：渐变", mode.text.toString())
+            mode.performClick()
+            assertEquals("彩色弹幕：默认", mode.text.toString())
+
+            val color = row("弹幕颜色：")
+            assertEquals("弹幕颜色：白色", color.text.toString())
+            color.performClick()
+            assertEquals("弹幕颜色：黄色", color.text.toString())
+            assertEquals(1, activity.getSharedPreferences("social", 0).getInt("color", 0))
+
+            social.settings(anchor)
+            assertEquals("彩色弹幕：默认", row("彩色弹幕：").text.toString())
+            assertEquals("弹幕颜色：黄色", row("弹幕颜色：").text.toString())
+        } finally {
+            social.destroy()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun overlayAppliesTheTwoRowLimitAndOverlapSettingAfterItIsLaidOut() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
