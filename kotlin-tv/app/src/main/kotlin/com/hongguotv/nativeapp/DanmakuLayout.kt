@@ -82,7 +82,11 @@ internal enum class DanmakuArea(val preference: String, val label: String, priva
     BOTTOM("bottom", "底部 1/2", 0.5f);
 
     fun region(viewHeightPx: Int, topInsetPx: Int, bottomInsetPx: Int, textHeightPx: Int): DanmakuRegion {
-        val available = (viewHeightPx - topInsetPx - bottomInsetPx).coerceAtLeast(0)
+        val top = when (this) {
+            TOP_EIGHTH, TOP_QUARTER, TOP_HALF, TOP_THREE_QUARTERS -> 0
+            else -> topInsetPx
+        }
+        val available = (viewHeightPx - top - bottomInsetPx).coerceAtLeast(0)
         val height = (available * fraction).toInt().coerceAtLeast(textHeightPx).coerceAtMost(available)
         val space = available - height
         val offset = when (this) {
@@ -90,11 +94,21 @@ internal enum class DanmakuArea(val preference: String, val label: String, priva
             BOTTOM -> space
             else -> 0
         }
-        return DanmakuRegion(topInsetPx + offset, height)
+        return DanmakuRegion(top + offset, height)
     }
 
     companion object {
         fun fromPreference(value: String?): DanmakuArea = entries.firstOrNull { it.preference == value } ?: TOP_HALF
+    }
+}
+
+internal enum class DanmakuDensity(val preference: String, val label: String, val startGapMs: Long) {
+    STANDARD("standard", "标准", 0),
+    RELAXED("relaxed", "较疏", 500),
+    SPARSE("sparse", "稀疏", 1000);
+
+    companion object {
+        fun fromPreference(value: String?): DanmakuDensity = entries.firstOrNull { it.preference == value } ?: STANDARD
     }
 }
 
@@ -110,6 +124,7 @@ internal object DanmakuLayout {
      * @param travelMs 单条弹幕完整穿过屏幕的时间
      * @param merge 五秒内相同文本是否合并为「文字 ×N」，保留最早出现时间
      * @param allowOverlap 轨道挤满时是否仍显示无法及时排入的弹幕
+     * @param density 控制所有轨道之间的弹幕入场间隔
      */
     fun assign(
         items: List<DanmakuItem>,
@@ -120,6 +135,7 @@ internal object DanmakuLayout {
         merge: Boolean = true,
         allowOverlap: Boolean = false,
         maxDelayMs: Long = MAX_DELAY_MS,
+        density: DanmakuDensity = DanmakuDensity.STANDARD,
         measureText: (String) -> Float,
     ): List<ScheduledDanmaku> {
         if (items.isEmpty() || lanes <= 0 || travelMs <= 0 || viewportWidthPx <= 0) return emptyList()
@@ -147,7 +163,11 @@ internal object DanmakuLayout {
         val clearanceMs = LongArray(lanes)
         val output = ArrayList<ScheduledDanmaku>(prepared.size)
         var overflowCount = 0
+        var nextStart = Long.MIN_VALUE
         for ((text, id, at, count) in prepared) {
+            val earliestStart = maxOf(at, nextStart)
+            val latestStart = at + maxDelayMs.coerceAtLeast(0)
+            if (earliestStart > latestStart) continue
             val display = if (count > 1) "$text ×$count" else text
             val widthPx = measureText(display)
             val clearance = ceil(travelMs * (widthPx.toDouble() + gapPx) / (viewportWidthPx + widthPx))
@@ -157,14 +177,13 @@ internal object DanmakuLayout {
             for (lane in 0 until lanes) {
                 val previous = lastOnLane[lane]
                 // 前条尾部先离开入口，较长的后条也须等到追不上前条才入轨。
-                val earliest = if (previous == null) at
-                    else maxOf(at, previous.startMs + maxOf(clearanceMs[lane], clearance))
+                val earliest = if (previous == null) earliestStart
+                    else maxOf(earliestStart, previous.startMs + maxOf(clearanceMs[lane], clearance))
                 if (earliest < bestStart) {
                     bestStart = earliest
                     bestLane = lane
                 }
             }
-            val latestStart = at + maxDelayMs.coerceAtLeast(0)
             if (bestStart > latestStart) {
                 if (!allowOverlap) continue
                 bestLane = overflowCount++ % lanes
@@ -174,6 +193,7 @@ internal object DanmakuLayout {
             lastOnLane[bestLane] = item
             clearanceMs[bestLane] = clearance
             output += item
+            if (density.startGapMs > 0) nextStart = bestStart + density.startGapMs
         }
         output.sortBy { it.startMs }
         return output

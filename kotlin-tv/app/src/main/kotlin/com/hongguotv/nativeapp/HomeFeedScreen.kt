@@ -154,7 +154,7 @@ internal class HomeFeedScreen(
         label(value, 14f).apply {
             id = View.generateViewId()
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = false
             isClickable = true
             gravity = Gravity.CENTER
             maxLines = 1
@@ -230,7 +230,7 @@ internal class HomeFeedScreen(
 
         val content = LinearLayout(activity).apply { setPadding(0, 0, 0, 0) }
         stage.isFocusable = true
-        stage.isFocusableInTouchMode = true
+        stage.isFocusableInTouchMode = false
         stage.isClickable = true
         stage.contentDescription = "左右换剧，确定暂停或继续，下键进入操作"
         stage.background = TvStyle.shape(activity, Color.BLACK, radius = 7)
@@ -790,8 +790,8 @@ internal class HomeFeedScreen(
                         if (recoverTrial && recoverEmptyTrial(error)) return@post
                         failed = true
                         status.visibility = View.VISIBLE
-                        val message =
-                            error.message.orEmpty().replace(Regex("https?://\\S+"), "[地址]").take(90)
+                        val message = networkFailureReason(error)
+                            ?: error.message.orEmpty().replace(Regex("https?://\\S+"), "[地址]").take(90)
                         if (error is NoNewRecommendationsException) {
                             exhaustedCursors += requestedCursor
                             status.text = "推荐接口未返回新作品 · 最近已去重 ${error.rememberedCount} 部\n可稍后换一批，或切换漫剧、真人剧继续发现"
