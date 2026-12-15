@@ -4,6 +4,8 @@ package com.hongguotv.core
 // 内容数据访问入口：封装搜索、详情与播放信息请求；界面层通过此处获取内容数据。
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -123,7 +125,11 @@ data class Rendition(
  * All playable renditions of one episode. Capability-first selection: TV boxes commonly cap AVC
  * decoders at 1920x1088 with width/height checked independently, rejecting portrait sizes.
  */
-class StreamLadder(val renditions: List<Rendition>) {
+class StreamLadder(
+    val renditions: List<Rendition>,
+    /** Optional higher-quality sources. Try these before the original ladder with their own short budget. */
+    val qualityUpgrades: List<Rendition> = emptyList(),
+) {
     // Ascending order: a greater element is the better tier (higher quality, h264 over others).
     // maxWithOrNull picks the best tier; minWithOrNull yields the closest-below fallback.
     private val better =
@@ -219,9 +225,15 @@ constructor(
         val passback: String,
         val offset: Int?,
         val updatedAt: Long,
+        val hasMore: Boolean,
+        val identity: PlaybackDeviceSession.Profile,
     )
 
     private val searchCursors = linkedMapOf<Triple<ContentType, String, Int>, SearchCursor>()
+    private val appSearchRoutes = linkedSetOf<Pair<ContentType?, String>>()
+    private var searchSigner: Pair<PlaybackDeviceSession.Profile, Signer>? = null
+    // Search uses the registered anonymous identity, never cookies from an account client.
+    private val searchHttp by lazy { http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build() }
 
     private data class UpcomingPlaybackModel(val entry: JSONObject, val savedAt: Long)
 
@@ -233,30 +245,20 @@ constructor(
     private fun text(
         url: String,
         signed: Signer.Request? = null,
-        retryTransient: Boolean = false,
+        retryDelaysMillis: List<Long> = emptyList(),
         client: OkHttpClient = http,
-        retryEmptyPlayback: Boolean = false,
     ): String {
         val request = signedRequest(url, signed)
         var retries = 0
         while (true) {
             try {
-                return fetchOnce(request, client, refreshTicket = retryEmptyPlayback)
+                return fetchOnce(request, client, refreshTicket = false)
             } catch (e: IOException) {
-                val temporary = PlayRetryPlan.temporary(e)
-                val delay =
-                    if (e is EmptyPlaybackResponseException) listOf(700L, 1500L).getOrNull(retries)
-                    else if (retries == 0) 700L else null
-                if (
-                    !retryTransient ||
-                        !temporary ||
-                        delay == null ||
-                        Thread.currentThread().isInterrupted
-                )
-                    throw e
-                // 空响应最多三次读取；连接故障仍只重试一次，不改变搜索、榜单的原有预算。
+                val delay = retryDelaysMillis.getOrNull(retries)
+                if (delay == null || !PlayRetryPlan.temporary(e)) throw e
+                RequestScope.ensureActive()
                 try {
-                    Thread.sleep(delay)
+                    sleep(delay)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw java.io.InterruptedIOException("请求已取消")
@@ -320,7 +322,7 @@ constructor(
         val query = Signer.encode(profile.toSortedMap())
         val payload = """{"biz_param":{"need_all_video_definition":true,"video_platform":3},"content_type":1,"video_id":"$id"}""".toByteArray()
         val request = Request.Builder()
-            .url("https://${PlayRetryPlan.host(0)}/novel/player/video_model/v1/?$query")
+            .url("https://${PlaybackRoutePreference.host() ?: PlayRetryPlan.host(0)}/novel/player/video_model/v1/?$query")
             .header("User-Agent", VendorConstants.VIDEO_UA.replace("/71332", "/73532"))
             .header("Accept", "application/json").header("Sdk-Version", "2").header("X-XS-From-Web", "0")
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -468,7 +470,7 @@ constructor(
         require(page in 1..100)
         // 榜单走收紧超时的专用客户端并重试一次瞬时失败；ttwid 由内存 Cookie 罐自动携带。
         val body =
-            text("$site/rank/${board.route}?page=$page", retryTransient = true, client = rankHttp)
+            text("$site/rank/${board.route}?page=$page", retryDelaysMillis = listOf(700L), client = rankHttp)
         return ComicRank.parse(body, page, board)
     }
 
@@ -530,7 +532,7 @@ constructor(
                 selection.request(cursor).toString().toByteArray(Charsets.UTF_8),
             )
         return FilteredDiscoveryParser.parse(
-            text(signed.url, signed, retryTransient = true),
+            text(signed.url, signed, retryDelaysMillis = listOf(700L)),
             cursor,
         )
     }
@@ -589,14 +591,48 @@ constructor(
             .take(8)
     }
 
-    /** The public website now loads cross-category results through its JSON endpoint. */
+    /** Keep website pagination while available; HTTP 444 requires a registered App search session. */
     fun searchAll(keyword: String, page: Int = 1, type: ContentType? = null): CatalogPage {
         require(keyword.isNotBlank() && keyword.length <= 80 && page in 1..100)
-        val raw =
-            text(
-                "$site/api/search/result?query=${Signer.encode(keyword)}&page=$page",
-                retryTransient = true,
-            )
+        return RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(45)) {
+            RequestScope.ensureActive()
+            val route = type to keyword
+            if (synchronized(appSearchRoutes) { route in appSearchRoutes }) {
+                appSearchAll(keyword, page, type)
+            } else {
+                try {
+                    websiteSearch(keyword, page, type)
+                } catch (error: ContentHttpException) {
+                    if (error.statusCode != 444) throw error
+                    RequestScope.ensureActive()
+                    synchronized(appSearchRoutes) {
+                        appSearchRoutes.add(route)
+                        while (appSearchRoutes.size > 100) appSearchRoutes.remove(appSearchRoutes.first())
+                    }
+                    // A website page number cannot be translated into an App cursor mid-search.
+                    if (page > 1) throw SearchSessionExpiredException()
+                    appSearchAll(keyword, page, type)
+                }
+            }
+        }
+    }
+
+    private fun appSearchAll(keyword: String, page: Int, type: ContentType?): CatalogPage {
+        val results = (type?.let { listOf(it) } ?: ContentType.entries).map {
+            RequestScope.ensureActive()
+            appSearch(keyword, page, it)
+        }
+        return CatalogPage(
+            SearchPayload.prioritize(results.flatMap { it.items }.distinctBy { it.id }, keyword),
+            results.any { it.hasMore },
+        )
+    }
+
+    private fun websiteSearch(keyword: String, page: Int, type: ContentType?): CatalogPage {
+        val raw = text(
+            "$site/api/search/result?query=${Signer.encode(keyword)}&page=$page",
+            retryDelaysMillis = listOf(700L, 1500L),
+        )
         val section =
             try {
                 JSONObject(raw)
@@ -623,99 +659,64 @@ constructor(
     }
 
     private fun appSearch(keyword: String, page: Int, type: ContentType): CatalogPage {
-        val values = VendorConstants.device.toMutableMap()
-        for (k in
-            listOf(
-                "version_code",
-                "manifest_version_code",
-                "update_version_code",
-                "pv_player",
-            )) values[k] = "72232"
+        RequestScope.ensureActive()
+        val identity = playbackSession.profile(searchHttp)
+        val values = identity.values.toMutableMap()
+        for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player"))
+            values[key] = "72232"
         values["version_name"] = "7.2.2.32"
-        values.putAll(
-            linkedMapOf(
-                "query" to keyword,
-                "count" to "20",
-                "offset" to ((page - 1) * 20).toString(),
-                "tab_type" to type.searchTab.toString(),
-                "bookshelf_search_plan" to "4",
-                "use_correct" to "true",
-                "user_is_login" to "0",
-            )
-        )
-        val cursor =
-            synchronized(searchCursors) {
-                val now = clock()
-                searchCursors.entries.removeAll {
-                    now - it.value.updatedAt > 300000 ||
-                        (page == 1 && it.key.first == type && it.key.second == keyword)
-                }
-                searchCursors[Triple(type, keyword, page - 1)]
+        // Playback binds its signer to a different version; keep search's process context separate.
+        val signer = synchronized(searchCursors) {
+            searchSigner?.takeIf { it.first === identity }?.second
+                ?: Signer(clock, values).also { searchSigner = identity to it }
+        }
+        val cursor = synchronized(searchCursors) {
+            val now = clock()
+            searchCursors.entries.removeAll {
+                now - it.value.updatedAt !in 0..300000 || it.value.identity !== identity ||
+                    (page == 1 && it.key.first == type && it.key.second == keyword)
             }
-        if (type == ContentType.COMIC && page > 1 && cursor == null)
-            throw SearchSessionExpiredException()
+            searchCursors[Triple(type, keyword, page - 1)]
+        }
+        if (page > 1 && cursor == null) throw SearchSessionExpiredException()
+        if (cursor != null && !cursor.hasMore) {
+            rememberSearchCursor(type, keyword, page, cursor.copy(updatedAt = clock()))
+            return CatalogPage(emptyList(), false)
+        }
+        values.putAll(linkedMapOf(
+            "query" to keyword,
+            "count" to "20",
+            "offset" to (cursor?.offset ?: ((page - 1) * 20)).toString(),
+            "tab_type" to type.searchTab.toString(),
+            "bookshelf_search_plan" to "4",
+            "use_correct" to "true",
+            "user_is_login" to "0",
+        ))
         cursor?.let {
             if (it.searchId.isNotBlank()) values["search_id"] = it.searchId
             if (it.passback.isNotBlank()) values["passback"] = it.passback
-            it.offset
-                ?.takeIf { offset -> offset >= 0 }
-                ?.let { offset -> values["offset"] = offset.toString() }
         }
-        val signed =
-            signer.sign(
-                "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v",
-                values,
-            )
-        val data = JSONObject(text(signed.url, signed))
-        if (data.optInt("code", -1) != 0) throw IOException("搜索接口暂不可用")
-        val tabs =
-            data.optJSONArray("search_tabs")
-                ?: data.optJSONObject("data")?.optJSONArray("search_tabs")
-                ?: throw IOException("搜索格式异常")
-        val tab =
-            tabs.objects().firstOrNull { it.optInt("tab_type") == type.searchTab }
-                ?: throw IOException("${type.label}搜索暂不可用")
-        val list = mutableListOf<Series>()
-        for (cell in (tab.optJSONArray("data") ?: JSONArray()).objects()) {
-            val cells = mutableListOf(cell)
-            runCatching { JSONObject(cell.str("lynx_data")).optJSONArray("cell_data")?.objects() }
-                .getOrNull()
-                ?.let { cells.addAll(it) }
-            for (row in cells) {
-                val video = row.optJSONArray("video_data")?.objects()?.firstOrNull() ?: continue
-                val id =
-                    video.str("series_id").ifEmpty {
-                        row.str("book_id").ifEmpty { row.str("search_result_id") }
-                    }
-                val title =
-                    row.optJSONObject("search_high_light")
-                        ?.optJSONObject("title")
-                        ?.str("text")
-                        .orEmpty()
-                        .ifEmpty { video.str("title").ifEmpty { row.str("cell_name") } }
-                val count = video.optInt("episode_cnt")
-                list +=
-                    Series(
-                        id,
-                        title,
-                        cleanUrl(video.str("cover").ifEmpty { video.str("cover_url") }),
-                        video.str("video_desc"),
-                        if (count > 0) "全 $count 集" else video.str("rec_text"),
-                        video.str("sub_title"),
-                    )
-            }
+        val signed = signer.sign(
+            "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v",
+            values,
+            identity = values,
+        )
+        val request = signedRequest(signed.url, signed).apply {
+            if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie)
         }
+        val result = SearchPayload.parse(fetchOnce(request, searchHttp, refreshTicket = false), type, keyword)
+        rememberSearchCursor(type, keyword, page, SearchCursor(
+            result.searchId, result.passback, result.nextOffset, clock(), result.hasMore, identity,
+        ))
+        return CatalogPage(result.items, result.hasMore && page < 100)
+    }
+
+    private fun rememberSearchCursor(type: ContentType, keyword: String, page: Int, cursor: SearchCursor) {
         synchronized(searchCursors) {
-            searchCursors[Triple(type, keyword, page)] =
-                SearchCursor(
-                    tab.str("search_id"),
-                    tab.str("passback"),
-                    tab.str("next_offset").toIntOrNull(),
-                    clock(),
-                )
+            RequestScope.ensureActive()
+            searchCursors[Triple(type, keyword, page)] = cursor
             while (searchCursors.size > 100) searchCursors.remove(searchCursors.keys.first())
         }
-        return CatalogPage(valid(list), tab.optBoolean("has_more", false) && page < 100)
     }
 
     private val producerCredits = linkedMapOf<String, ProducerCredit>()
@@ -728,7 +729,9 @@ constructor(
                 "https://api5-normal-sinfonlinec.fqnovel.com/reading/bookapi/multi-detail/v1/",
                 VendorConstants.device + mapOf("book_id" to batch.joinToString(","), "book_type" to "2"),
             )
-            val rows = Producers.parse(JSONObject(text(signed.url, signed))).filterKeys { it in batch }
+            val body = text(signed.url, signed)
+            if (body.isBlank()) throw EmptyProducerResponseException()
+            val rows = Producers.parse(JSONObject(body)).filterKeys { it in batch }
             result.putAll(rows)
             synchronized(producerCredits) {
                 producerCredits.putAll(rows)
@@ -853,7 +856,7 @@ constructor(
         RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(15)) {
             val transport = http.newBuilder().connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(8, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
-            var failure: IOException? = null
+            val failures = mutableListOf<IOException>()
             // Existing browsing signature: no account login or playback-device registration.
             for (host in listOf("api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com")) {
                 RequestScope.ensureActive()
@@ -865,10 +868,15 @@ constructor(
                     return@withDeadline EpisodeDirectory.parse(body, expectedCount)
                 } catch (problem: IOException) {
                     RequestScope.ensureActive()
-                    failure = problem
+                    failures += problem
                 }
             }
-            throw IOException("完整分集暂不可用，请稍后重试", failure)
+            // A second node can recover a stale rejection. Only classify the directory as
+            // unavailable when every node explicitly rejected this title; timeouts remain retryable.
+            if (failures.all { it is EpisodeDirectoryUnavailableException }) throw failures.first()
+            throw IOException("完整分集暂不可用，请稍后重试", failures.last()).apply {
+                failures.dropLast(1).forEach(::addSuppressed)
+            }
         }
 
     /**
@@ -895,6 +903,7 @@ constructor(
         transport: OkHttpClient = http,
         strict: Boolean = false,
         mobileV5: Boolean = false,
+        host: String = PlaybackRoutePreference.host() ?: PlayRetryPlan.host(0),
     ): JSONObject? {
         val extra = mapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
@@ -902,38 +911,38 @@ constructor(
             "use_os_player" to "0", "video_platform" to "1024", "source" to "0",
             "from_video_id" to "",
         )
-        // One preferred request; the legacy path retains the bounded cross-host retry budget.
-        for (host in listOf(PlayRetryPlan.hosts.first())) {
-            val request = if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock())
-            else playbackRequest(
-                "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",
-                identity, extra,
-            )
-            val text =
-                try {
-                    fetchPlaybackModel(request, transport, trace, PlaybackRequestTrace.Stage.GET)
-                } catch (problem: IOException) {
-                    if (strict || Thread.currentThread().isInterrupted) throw problem
-                    continue
-                } catch (problem: RuntimeException) {
-                    if (strict) throw problem
-                    continue
-                }
-            val root = runCatching { JSONObject(text) }.getOrNull()
-            if (root == null) { trace.rejected(); continue }
-            if (strict) PlaybackModels.checkStatus(root)
-            val code = root.optInt("code", root.optInt("Code", -1))
-            if (code != 0) { trace.rejected(code); continue }
-            val data = root.optJSONObject("data") ?: continue
-            val rows = data.optJSONObject("video_model_data") ?: data
-            val row =
-                rows.optJSONObject(id)
-                    ?: if (strict) null else rows.keys().asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull()
-            val model = PlaybackModels.objectValue(row?.opt("video_model")) ?: continue
-            if (!strict && (model.optJSONArray("video_list")?.length() ?: 0) == 0) continue
-            return JSONObject().put("video_model", model)
+        val request = if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock())
+        else playbackRequest(
+            "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",
+            identity, extra,
+        )
+        val text = try {
+            fetchPlaybackModel(request, transport, trace, PlaybackRequestTrace.Stage.GET)
+        } catch (problem: IOException) {
+            if (strict || Thread.currentThread().isInterrupted) throw problem
+            return null
+        } catch (problem: RuntimeException) {
+            if (strict) throw problem
+            return null
         }
-        return null
+        val root = runCatching { JSONObject(text) }.getOrNull()
+        if (root == null) {
+            trace.rejected()
+            return null
+        }
+        if (strict) PlaybackModels.checkStatus(root)
+        val code = root.optInt("code", root.optInt("Code", -1))
+        if (code != 0) {
+            trace.rejected(code)
+            return null
+        }
+        val data = root.optJSONObject("data") ?: return null
+        val rows = data.optJSONObject("video_model_data") ?: data
+        val row = rows.optJSONObject(id)
+            ?: if (strict) null else rows.keys().asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull()
+        val model = PlaybackModels.objectValue(row?.opt("video_model")) ?: return null
+        if (!strict && (model.optJSONArray("video_list")?.length() ?: 0) == 0) return null
+        return JSONObject().put("video_model", model)
     }
 
     /** 诊断旁路：返回原始 video_list 各档（含 bytevc2），不参与正式播放路径；relay 探针专用。 */
@@ -992,16 +1001,27 @@ constructor(
         metadataAhead: List<String> = emptyList(),
         speculative: Boolean = false,
         acceptable: (Rendition) -> Boolean = { true },
+        preferredQuality: Int? = null,
         onPrimaryEmpty: (() -> Unit)? = null,
     ): StreamLadder =
         RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(if (speculative) 2 else 8)) {
             val profile = if (speculative) playbackSession.existing()
                 ?: throw IOException("播放设备尚未就绪") else playbackSession.profile(http)
-            fun read(identity: PlaybackDeviceSession.Profile): StreamLadder =
-                mobileStreamLadder(id, identity, speculative, acceptable, onPrimaryEmpty).also {
+            val pinnedHost = PlaybackRoutePreference.host()
+            val pinnedRoute = pinnedHost?.let { PlaybackRoutes.Route(single = false, host = it) }
+            fun read(identity: PlaybackDeviceSession.Profile): StreamLadder = try {
+                mobileStreamLadder(id, identity, speculative, acceptable, preferredQuality, onPrimaryEmpty, pinnedHost).also {
                     RequestScope.ensureActive()
+                    if (!speculative && pinnedRoute != null) identity.routes.success(pinnedRoute, clock())
                     identity.recordPlayableModel()
                 }
+            } catch (failure: IOException) {
+                RequestScope.ensureActive()
+                if (!speculative && pinnedRoute != null && (PlayRetryPlan.temporary(failure) || modelTimedOut(failure))) {
+                    identity.routes.failed(pinnedRoute, clock(), failure is EmptyPlaybackResponseException)
+                }
+                throw failure
+            }
             try {
                 read(profile)
             } catch (empty: EmptyPlaybackResponseException) {
@@ -1020,61 +1040,224 @@ constructor(
         profile: PlaybackDeviceSession.Profile,
         speculative: Boolean,
         acceptable: (Rendition) -> Boolean,
+        preferredQuality: Int?,
         onPrimaryEmpty: (() -> Unit)?,
+        pinnedHost: String?,
     ): StreamLadder {
+        val primaryTransport = if (!speculative && pinnedHost == null) reserveModelRouteTime(http) else http
         return try {
-            MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock(), acceptable = acceptable)
-                .also { profile.recordPlayablePrimaryModel() }
-        } catch (empty: EmptyPlaybackResponseException) {
-            profile.recordEmptyPrimaryModel(clock())
-            if (speculative) throw empty
+            MobilePlayback.ladder(id, profile.values, primaryTransport, MobilePlayback.signer, clock(),
+                host = pinnedHost, acceptable = acceptable)
+                .let { ladder ->
+                    profile.recordPlayablePrimaryModel()
+                    if (preferredQuality == null || ladder.renditions.any { it.quality == preferredQuality && acceptable(it) }) ladder
+                    else addPreferredQuality(ladder, id, profile, pinnedHost, preferredQuality, acceptable)
+                }
+        } catch (primary: IOException) {
             RequestScope.ensureActive()
-            onPrimaryEmpty?.invoke()
+            if (!speculative && primary is PlaybackSourceException &&
+                primary.reason == PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE
+            ) {
+                val compatible = try {
+                    decoderFallbackLadder(id, acceptable)
+                } catch (alternate: IOException) {
+                    RequestScope.ensureActive()
+                    primary.addSuppressed(alternate)
+                    null
+                }
+                return compatible?.takeIf { it.renditions.isNotEmpty() } ?: throw primary
+            }
+            val empty = primary as? EmptyPlaybackResponseException
+            if (empty != null) profile.recordEmptyPrimaryModel(clock())
+            else if (modelTimedOut(primary)) {
+                val route = pinnedHost?.let(PlayRetryPlan::tag) ?: "primary"
+                primary.addSuppressed(PlaybackDiagnosticException("stage=mobile-model route=$route"))
+            }
+            if (speculative || (empty == null && (pinnedHost != null || !modelTimedOut(primary)))) throw primary
+            if (empty != null) onPrimaryEmpty?.invoke()
             val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
             val trace = PlaybackRequestTrace()
-            val entry = try {
-                tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true)
-            } catch (_: EmptyPlaybackResponseException) {
+            val (entry, tabHost) = try {
+                mobileVideoTabModel(id, profile, trace, transport, pinnedHost)
+            } catch (tabs: EmptyPlaybackResponseException) {
+                var finalEmpty: EmptyPlaybackResponseException? = null
+                if (pinnedHost == null && System.nanoTime() < RequestScope.deadlineAtMost(Long.MAX_VALUE)) {
+                    // GET and current POST can differ on the same host. Manual LF already uses
+                    // this model, so try it before declaring every automatic route empty.
+                    try {
+                        return MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock(),
+                            host = PlayRetryPlan.host(2), acceptable = acceptable)
+                    } catch (fallback: IOException) {
+                        RequestScope.ensureActive()
+                        if (fallback !is EmptyPlaybackResponseException) {
+                            fallback.addSuppressed(primary)
+                            fallback.addSuppressed(PlaybackDiagnosticException("video-tab ${trace.summary()} alternate-model=lf"))
+                            throw fallback
+                        }
+                        finalEmpty = fallback
+                    }
+                }
+                val finalModel = if (finalEmpty == null) "" else " alternate-model=lf/empty"
+                // A timeout is not an empty response. Do not replace a previously good identity on this evidence.
+                if (empty == null || (pinnedHost == null && finalEmpty == null)) {
+                    val failure = if (empty == null) primary else InterruptedIOException("deadline reached").apply {
+                        addSuppressed(primary)
+                    }
+                    failure.addSuppressed(tabs)
+                    failure.addSuppressed(PlaybackDiagnosticException("video-tab ${trace.summary()}$finalModel"))
+                    throw failure
+                }
                 throw EmptyPlaybackResponseException(empty.detail, allPlaybackModelsEmpty = true).apply {
-                    addSuppressed(empty)
-                    addSuppressed(PlaybackDiagnosticException("video-tab-empty ${trace.summary()}"))
+                    addSuppressed(primary)
+                    finalEmpty?.let(::addSuppressed)
+                    addSuppressed(PlaybackDiagnosticException("video-tab-empty ${trace.summary()}$finalModel"))
                 }
             } catch (fallback: IOException) {
                 val failure = if (fallback is ContentHttpException)
                     PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, fallback.statusCode)
                 else fallback
                 throw failure.apply {
-                    addSuppressed(empty)
+                    addSuppressed(primary)
                     addSuppressed(PlaybackDiagnosticException("video-tab ${trace.summary()}"))
                 }
             }
             RequestScope.ensureActive()
             val model = entry?.optJSONObject("video_model")
             if (model == null) {
-                empty.addSuppressed(PlaybackDiagnosticException("video-tab-no-model ${trace.summary()}"))
-                throw empty
+                primary.addSuppressed(PlaybackDiagnosticException("video-tab-no-model ${trace.summary()}"))
+                throw primary
             }
-            val rows = PlaybackModels.renditions(model)
-            if (rows.isNotEmpty()) return MobilePlayback.compatibleLadder(model, transport, rows, acceptable)
+            try {
+                return MobilePlayback.compatibleLadder(model, transport, PlaybackModels.renditions(model), acceptable)
+            } catch (failure: PlaybackSourceException) {
+                if (failure.reason != PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE) throw failure
+            }
 
-            // The tab model can contain only bytevc2. The mobile model on the same host can supply HEVC.
-            val alternateHost = PlayRetryPlan.host(0)
+            // If the tab model and codec negotiation supply no native source, try the mobile model on that host.
             try {
                 MobilePlayback.ladder(
-                    id, profile.values, http, MobilePlayback.signer, clock(), host = alternateHost, acceptable = acceptable,
+                    id, profile.values, http, MobilePlayback.signer, clock(), host = tabHost, acceptable = acceptable,
                 )
             } catch (alternate: IOException) {
                 RequestScope.ensureActive()
-                alternate.addSuppressed(empty)
+                alternate.addSuppressed(primary)
                 alternate.addSuppressed(
                     PlaybackDiagnosticException(
-                        "video-tab-no-compatible-source ${trace.summary()} alternate-model=${PlayRetryPlan.tag(alternateHost)}"
+                        "video-tab-no-compatible-source ${trace.summary()} alternate-model=${PlayRetryPlan.tag(tabHost)}"
                     )
                 )
                 throw alternate
             }
         }
     }
+
+    /** Fetches the tab model's alternative codecs after the primary ladder fails decoder checks. */
+    fun decoderFallbackLadder(id: String, acceptable: (Rendition) -> Boolean): StreamLadder? =
+        RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(3)) {
+            val profile = playbackSession.existing() ?: return@withDeadline null
+            val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+            val host = PlaybackRoutePreference.host() ?: PlayRetryPlan.host(0)
+            val model = tabVideoModel(id, profile, transport = transport, strict = true, mobileV5 = true, host = host)
+                ?.optJSONObject("video_model") ?: return@withDeadline null
+            val direct = PlaybackModels.renditions(model)
+            // The lower tab tiers can be ByteVC2 while its own codec endpoint offers standard HEVC.
+            // Negotiate even when a direct tier looks usable from metadata alone.
+            val compatible = if (PlaybackModels.fallback(model) == null) emptyList() else {
+                try {
+                    MobilePlayback.compatibleLadder(model, transport, acceptable = acceptable).renditions
+                } catch (failure: IOException) {
+                    RequestScope.ensureActive()
+                    if (direct.none(acceptable)) throw failure
+                    emptyList()
+                }
+            }
+            StreamLadder((compatible + direct).distinctBy { it.url })
+        }
+
+    private fun addPreferredQuality(
+        ladder: StreamLadder,
+        id: String,
+        profile: PlaybackDeviceSession.Profile,
+        pinnedHost: String?,
+        preferredQuality: Int,
+        acceptable: (Rendition) -> Boolean,
+    ): StreamLadder {
+        val now = System.nanoTime()
+        val limit = RequestScope.deadlineAtMost(now + TimeUnit.MILLISECONDS.toNanos(1200))
+        if (limit - now < TimeUnit.MILLISECONDS.toNanos(200)) return ladder
+        // The single-episode POST can supply only 720P while the existing tab GET has 1080P.
+        // This optional lookup cannot replace a playable response with a failed one.
+        return try {
+            RequestScope.withDeadline(limit) {
+                val host = pinnedHost ?: PlayRetryPlan.host(0)
+                val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+                val model = tabVideoModel(id, profile, transport = transport, strict = true, mobileV5 = true, host = host)
+                    ?.optJSONObject("video_model") ?: return@withDeadline ladder
+                val upgrades = PlaybackModels.renditions(model).filter { it.quality == preferredQuality && acceptable(it) }
+                if (upgrades.isEmpty()) ladder else StreamLadder(ladder.renditions, upgrades)
+            }
+        } catch (_: IOException) {
+            RequestScope.ensureActive()
+            ladder
+        }
+    }
+
+    /** Keep the absolute deadline shared while reserving some of it for the remaining hosts. */
+    private fun reserveModelRouteTime(transport: OkHttpClient): OkHttpClient {
+        val remaining = TimeUnit.NANOSECONDS.toMillis(RequestScope.deadlineAtMost(Long.MAX_VALUE) - System.nanoTime())
+        if (remaining < 600) return transport
+        val budget = remaining - minOf(2500L, remaining / 2)
+        val configured = transport.callTimeoutMillis.toLong()
+        return if (configured in 1..budget) transport
+            else transport.newBuilder().callTimeout(budget, TimeUnit.MILLISECONDS).build()
+    }
+
+    private fun mobileVideoTabModel(
+        id: String,
+        profile: PlaybackDeviceSession.Profile,
+        trace: PlaybackRequestTrace,
+        transport: OkHttpClient,
+        pinnedHost: String?,
+    ): Pair<JSONObject?, String> {
+        if (pinnedHost != null) {
+            return tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true, host = pinnedHost) to pinnedHost
+        }
+        val failures = mutableListOf<IOException>()
+        fun fail(error: IOException): Nothing {
+            failures.filter { it !== error }.forEach(error::addSuppressed)
+            throw error
+        }
+        for ((index, host) in PlayRetryPlan.hosts.withIndex()) {
+            RequestScope.ensureActive()
+            if (System.nanoTime() >= RequestScope.deadlineAtMost(Long.MAX_VALUE)) {
+                fail(failures.firstOrNull(::modelTimedOut) ?: InterruptedIOException("deadline reached"))
+            }
+            val client = if (index < PlayRetryPlan.hosts.lastIndex) reserveModelRouteTime(transport) else transport
+            val model = try {
+                tabVideoModel(id, profile, trace, client, strict = true, mobileV5 = true, host = host)
+            } catch (failure: IOException) {
+                RequestScope.ensureActive()
+                if (failure !is EmptyPlaybackResponseException && !modelTimedOut(failure)) {
+                    if (failure is ContentHttpException || failure is PlaybackSourceException ||
+                        failure is PlaybackServiceBackoffException) fail(failure)
+                    // Keep the original timeout so the caller can use its verified recent source.
+                    val timeout = failures.firstOrNull(::modelTimedOut)
+                    failures += failure
+                    fail(timeout ?: failure)
+                }
+                failures += failure
+                continue
+            }
+            if (model == null) failures.firstOrNull(::modelTimedOut)?.let { fail(it) }
+            return model to host
+        }
+        // Keep the timeout if a mix of timeouts and empty responses exhausted the routes.
+        fail(failures.firstOrNull(::modelTimedOut) ?: failures.last())
+    }
+
+    private fun modelTimedOut(problem: IOException) =
+        problem is SocketTimeoutException ||
+            problem is InterruptedIOException && problem.message in setOf("timeout", "deadline reached")
 
     /** Retained legacy transport for compatibility regression coverage. */
     internal fun legacyStreamLadderWithCompatibility(id: String, metadataAhead: List<String> = emptyList(), speculative: Boolean = false): StreamLadder {
